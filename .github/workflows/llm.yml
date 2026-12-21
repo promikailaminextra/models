@@ -1,326 +1,225 @@
-name: LLM over bore.pub
+
+name: Ollama Model over Pinggy
 
 on:
-  workflow_dispatch:
-    inputs:
-      model:
-        description: Ollama model to serve
-        required: true
-        default: qwen2.5-coder:3b
-        type: choice
-        options:
-          - qwen2.5-coder:3b
-          - qwen2.5-coder:7b
-          - deepseek-coder:6.7b
-          - starcoder2:7b
-          - custom
-      custom_model:
-        description: Custom Ollama model reference (used when model=custom)
-        required: false
-        default: ""
-        type: string
-      model_source:
-        description: Pull the model from Ollama or restore it from the model release
-        required: true
-        default: ollama
-        type: choice
-        options:
-          - ollama
-          - release
-      release_tag:
-        description: Release tag that contains packaged model assets
-        required: true
-        default: llm-models
-        type: string
-      timeout_minutes:
-        description: Minutes to keep the model and bore tunnel online (1-300)
-        required: true
-        default: 30
-        type: number
-      warmup:
-        description: Run a small inference request before publishing the tunnel
-        required: true
-        default: true
-        type: boolean
-      run_agent:
-        description: Run the C++ CLI agent against the tunnel
-        required: true
-        default: true
-        type: boolean
-      agent_task:
-        description: Task passed to the CLI agent
-        required: false
-        default: List the repository files and summarize what this project does. Do not modify files.
-        type: string
-      agent_max_steps:
-        description: Maximum number of agent steps
-        required: true
-        default: 20
-        type: number
-      agent_timeout_minutes:
-        description: Maximum minutes for the CLI agent
-        required: true
-        default: 10
-        type: number
-      agent_api:
-        description: API flavor used by the CLI agent
-        required: true
-        default: auto
-        type: choice
-        options:
-          - auto
-          - ollama
-          - openai
+    workflow_dispatch:
+        inputs:
+            model:
+                description: Ollama model to download
+                required: true
+                default: qwen2.5-coder:3b
+                type: choice
+                options:
+                    - qwen2.5-coder:3b
+                    - qwen2.5-coder:7b
+                    - deepseek-coder:6.7b
+                    - starcoder2:7b
+                    - custom
+
+            custom_model:
+                description: Custom Ollama model reference
+                required: false
+                default: ""
+                type: string
+
+            timeout_minutes:
+                description: Tunnel lifetime (1-55 minutes)
+                required: true
+                default: 30
+                type: number
 
 permissions:
-  contents: write
-  actions: read
+    contents: read
 
 concurrency:
-  group: llm-tunnel-${{ github.repository }}
-  cancel-in-progress: false
+    group: ollama-pinggy-${{ github.repository }}
+    cancel-in-progress: false
 
 jobs:
-  serve:
-    name: Serve model
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      address: ${{ steps.tunnel.outputs.address }}
-      host: ${{ steps.tunnel.outputs.host }}
-      port: ${{ steps.tunnel.outputs.port }}
-      model: ${{ steps.resolve.outputs.model }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+    serve:
+        name: Download and Host Model
+        runs-on: ubuntu-latest
+        timeout-minutes: 360
 
-      - name: Validate timeout
-        run: |
-          set -euo pipefail
-          minutes="${{ inputs.timeout_minutes }}"
-          if [ "$minutes" -lt 1 ] || [ "$minutes" -gt 300 ]; then
-            echo "timeout_minutes must be between 1 and 300" >&2
-            exit 1
-          fi
+        steps:
+            - name: Resolve model
+              id: resolve
+              env:
+                  INPUT_MODEL: ${{ inputs.model }}
+                  CUSTOM_MODEL: ${{ inputs.custom_model }}
+              run: |
+                  set -euo pipefail
 
-      - name: Resolve model
-        id: resolve
-        env:
-          INPUT_MODEL: ${{ inputs.model }}
-          INPUT_CUSTOM_MODEL: ${{ inputs.custom_model }}
-        run: bash scripts/resolve-model.sh
+                  if [ "$INPUT_MODEL" = "custom" ]; then
+                      MODEL="$CUSTOM_MODEL"
+                  else
+                      MODEL="$INPUT_MODEL"
+                  fi
 
-      - name: Install and start Ollama
-        run: bash scripts/install-ollama.sh
+                  if [ -z "$MODEL" ]; then
+                      echo "Model cannot be empty"
+                      exit 1
+                  fi
 
-      - name: Restore model from release
-        if: ${{ inputs.model_source == 'release' }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          bash scripts/restore-release-model.sh \
-            "$MODEL_SAFE" \
-            "${{ inputs.release_tag }}" \
-            "${{ github.repository }}" \
-            "$OLLAMA_MODELS"
+                  if [[ "$MODEL" == *$'\n'* ]]; then
+                      echo "Invalid model reference"
+                      exit 1
+                  fi
 
-      - name: Pull model from Ollama
-        if: ${{ inputs.model_source == 'ollama' }}
-        run: bash scripts/pull-model.sh "$MODEL"
+                  echo "model=$MODEL" >> "$GITHUB_OUTPUT"
 
-      - name: Verify model
-        run: |
-          set -euo pipefail
-          OLLAMA_HOST=http://127.0.0.1:11434 ollama list
-          OLLAMA_HOST=http://127.0.0.1:11434 ollama show "$MODEL" | head -40
+            - name: Validate timeout
+              env:
+                  TIMEOUT: ${{ inputs.timeout_minutes }}
+              run: |
+                  set -euo pipefail
 
-      - name: Warm up model
-        if: ${{ inputs.warmup }}
-        run: |
-          set -euo pipefail
-          payload="$(jq -n --arg model "$MODEL" \
-            '{model: $model, prompt: "Reply with OK.", stream: false, options: {num_predict: 4}}')"
-          curl -fsS --max-time 900 \
-            -H 'Content-Type: application/json' \
-            -d "$payload" \
-            http://127.0.0.1:11434/api/generate | jq -r '.response // empty'
+                  if [ "$TIMEOUT" -lt 1 ] || [ "$TIMEOUT" -gt 55 ]; then
+                      echo "Timeout must be between 1 and 55 minutes"
+                      exit 1
+                  fi
 
-      - name: Install bore
-        run: bash scripts/install-bore.sh
+            - name: Install Ollama
+              run: |
+                  set -euo pipefail
 
-      - name: Start bore tunnel
-        id: tunnel
-        env:
-          GITHUB_RUN_ID: ${{ github.run_id }}
-          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_SERVER_URL: ${{ github.server_url }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/llm-tunnel"
-          bash scripts/start-tunnel.sh \
-            11434 \
-            "$RUNNER_TEMP/llm-tunnel/tunnel.json" \
-            "$MODEL" \
-            "${{ inputs.timeout_minutes }}"
+                  curl -fsSL https://ollama.com/install.sh | sh
 
-      - name: Publish tunnel details
-        uses: actions/upload-artifact@v4
-        with:
-          name: llm-tunnel-${{ github.run_id }}
-          path: ${{ runner.temp }}/llm-tunnel/tunnel.json
-          if-no-files-found: error
-          retention-days: 1
+                  sudo systemctl stop ollama || true
 
-      - name: Publish tunnel release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          bash scripts/publish-tunnel-release.sh \
-            "$RUNNER_TEMP/llm-tunnel/tunnel.json" \
-            tunnel \
-            "$GITHUB_REPOSITORY"
+                  export OLLAMA_HOST=127.0.0.1:11434
 
-      - name: Add connection details to summary
-        run: |
-          set -euo pipefail
-          address="${{ steps.tunnel.outputs.address }}"
-          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
-          ### LLM tunnel
+                  ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+                  echo "OLLAMA_PID=$!" >> "$GITHUB_ENV"
 
-          - Model: \`$MODEL\`
-          - Address: \`$address\`
-          - API base URL: \`http://$address\`
-          - Local Ollama port: \`11434\`
-          - Keep-alive: ${{ inputs.timeout_minutes }} minute(s)
-          - Tunnel artifact: \`llm-tunnel-${{ github.run_id }}\`
-          - Tunnel release: https://github.com/$GITHUB_REPOSITORY/releases/tag/tunnel
-          EOF
+                  echo "OLLAMA_HOST=127.0.0.1:11434" >> "$GITHUB_ENV"
 
-      - name: Keep model and tunnel online
-        run: |
-          set -euo pipefail
-          mark_offline() {
-            bash scripts/mark-tunnel-release-offline.sh \
-              tunnel "$GITHUB_REPOSITORY" \
-              "serve job ended or was cancelled" || true
-          }
-          trap mark_offline EXIT INT TERM
-          bore_pid="$(cat "$RUNNER_TEMP/llm-tunnel/bore.pid")"
-          bash scripts/keep-alive.sh "${{ inputs.timeout_minutes }}" "$OLLAMA_PID" "$bore_pid"
+                  for i in $(seq 1 60); do
+                      if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then
+                          echo "Ollama server is ready"
+                          exit 0
+                      fi
+                      sleep 2
+                  done
 
-      - name: Mark tunnel release offline
-        if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          bash scripts/mark-tunnel-release-offline.sh \
-            tunnel "$GITHUB_REPOSITORY" "serve job ended" || true
+                  cat "$RUNNER_TEMP/ollama.log"
+                  exit 1
 
-  agent:
-    name: Run CLI agent
-    if: ${{ inputs.run_agent }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+            - name: Download model
+              env:
+                  MODEL: ${{ steps.resolve.outputs.model }}
+                  OLLAMA_HOST: 127.0.0.1:11434
+              run: |
+                  set -euo pipefail
 
-      - name: Build CLI agent
-        run: |
-          set -euo pipefail
-          cmake -S cli -B build/cli -DCMAKE_BUILD_TYPE=Release
-          cmake --build build/cli --parallel
+                  echo "Downloading: $MODEL"
 
-      - name: Test CLI agent
-        run: ./build/cli/llm-agent --self-test
+                  ollama pull "$MODEL"
 
-      - name: Validate agent limits
-        env:
-          AGENT_MAX_STEPS: ${{ inputs.agent_max_steps }}
-          AGENT_TIMEOUT_MINUTES: ${{ inputs.agent_timeout_minutes }}
-        run: |
-          set -euo pipefail
-          if [ "$AGENT_MAX_STEPS" -lt 1 ]; then
-            echo "agent_max_steps must be at least 1" >&2
-            exit 1
-          fi
-          if [ "$AGENT_TIMEOUT_MINUTES" -lt 1 ]; then
-            echo "agent_timeout_minutes must be at least 1" >&2
-            exit 1
-          fi
+                  echo "Model downloaded successfully"
 
-      - name: Wait for tunnel details
-        id: tunnel
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
-        run: |
-          set -euo pipefail
-          max_wait_seconds=$(( (TIMEOUT_MINUTES + 30) * 60 ))
-          bash scripts/wait-for-tunnel.sh \
-            "${{ github.repository }}" \
-            "${{ github.run_id }}" \
-            "llm-tunnel-${{ github.run_id }}" \
-            "$RUNNER_TEMP/llm-tunnel" \
-            "$max_wait_seconds" \
-            10
+                  ollama list
 
-      - name: Run CLI agent against tunnel
-        env:
-          AGENT_TASK: ${{ inputs.agent_task }}
-          AGENT_MAX_STEPS: ${{ inputs.agent_max_steps }}
-          AGENT_TIMEOUT_MINUTES: ${{ inputs.agent_timeout_minutes }}
-          AGENT_API: ${{ inputs.agent_api }}
-        run: |
-          set -euo pipefail
-          ./build/cli/llm-agent \
-            --tunnel "$RUNNER_TEMP/llm-tunnel/tunnel.json" \
-            --api "$AGENT_API" \
-            --task "$AGENT_TASK" \
-            --max-steps "$AGENT_MAX_STEPS" \
-            --timeout "$(( AGENT_TIMEOUT_MINUTES * 60 ))" \
-            --shell-timeout 300 \
-            --log "$RUNNER_TEMP/llm-agent.log"
+            - name: Install SSH client
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y openssh-client
 
-      - name: Add agent details to summary
-        if: always()
-        run: |
-          set -euo pipefail
-          address="${TUNNEL_ADDRESS:-not available}"
-          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
-          ### CLI agent
+            - name: Start Pinggy tunnel
+              env:
+                  MODEL: ${{ steps.resolve.outputs.model }}
+                  TIMEOUT: ${{ inputs.timeout_minutes }}
+              run: |
+                  set -euo pipefail
 
-          - Tunnel address: \`$address\`
-          - Model: \`${TUNNEL_MODEL:-${{ inputs.model }}}\`
-          - Maximum steps: ${{ inputs.agent_max_steps }}
-          - Agent timeout: ${{ inputs.agent_timeout_minutes }} minute(s)
-          - Task: ${{ inputs.agent_task }}
-          EOF
+                  LOG="$RUNNER_TEMP/pinggy.log"
 
-      - name: Upload agent log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: llm-agent-${{ github.run_id }}
-          path: ${{ runner.temp }}/llm-agent.log
-          if-no-files-found: ignore
-          retention-days: 7
+                  echo "Starting Pinggy tunnel..."
 
-  cleanup:
-    name: Mark tunnel release offline
-    runs-on: ubuntu-latest
-    needs:
-      - serve
-    if: always()
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+                  ssh -T \
+                      -p 443 \
+                      -o StrictHostKeyChecking=no \
+                      -o UserKnownHostsFile=/dev/null \
+                      -o ServerAliveInterval=30 \
+                      -o ServerAliveCountMax=3 \
+                      -R0:127.0.0.1:11434 \
+                      free.pinggy.io \
+                      > "$LOG" 2>&1 &
 
-      - name: Mark tunnel release offline
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          bash scripts/mark-tunnel-release-offline.sh \
-            tunnel "${{ github.repository }}" "workflow finished"
+                  PINGGY_PID=$!
+
+                  cleanup() {
+                      kill "$PINGGY_PID" 2>/dev/null || true
+                      kill "$OLLAMA_PID" 2>/dev/null || true
+                  }
+
+                  trap cleanup EXIT INT TERM
+
+                  URL=""
+
+                  for i in $(seq 1 60); do
+                      URL=$(grep -Eo 'https://[a-zA-Z0-9.-]+\.pinggy\.link' "$LOG" | head -1 || true)
+
+                      if [ -n "$URL" ]; then
+                          break
+                      fi
+
+                      if ! kill -0 "$PINGGY_PID" 2>/dev/null; then
+                          cat "$LOG"
+                          echo "Pinggy tunnel failed"
+                          exit 1
+                      fi
+
+                      sleep 2
+                  done
+
+                  if [ -z "$URL" ]; then
+                      cat "$LOG"
+                      echo "Could not obtain Pinggy URL"
+                      exit 1
+                  fi
+
+                  echo ""
+                  echo "=================================="
+                  echo "       OLLAMA SERVER ONLINE"
+                  echo "=================================="
+                  echo "Model: $MODEL"
+                  echo "URL: $URL"
+                  echo "API: $URL/api"
+                  echo "Timeout: $TIMEOUT minutes"
+                  echo "=================================="
+
+                  {
+                      echo "## Ollama Server"
+                      echo ""
+                      echo "- **Model:** \`$MODEL\`"
+                      echo "- **Public URL:** $URL"
+                      echo "- **API Base:** \`$URL/api\`"
+                      echo "- **API Generate:** \`$URL/api/generate\`"
+                      echo "- **API Chat:** \`$URL/api/chat\`"
+                      echo "- **Lifetime:** $TIMEOUT minutes"
+                  } >> "$GITHUB_STEP_SUMMARY"
+
+                  echo "Waiting for timeout..."
+
+                  elapsed=0
+                  limit=$((TIMEOUT * 60))
+
+                  while [ "$elapsed" -lt "$limit" ]; do
+                      if ! kill -0 "$PINGGY_PID" 2>/dev/null; then
+                          echo "Pinggy tunnel disconnected"
+                          cat "$LOG"
+                          exit 1
+                      fi
+
+                      if ! kill -0 "$OLLAMA_PID" 2>/dev/null; then
+                          echo "Ollama server stopped"
+                          exit 1
+                      fi
+
+                      sleep 10
+                      elapsed=$((elapsed + 10))
+                  done
+
+                  echo "Tunnel lifetime completed"
+                  
