@@ -1,11 +1,11 @@
 
-name: Ollama Model over Pinggy
+name: Ollama Model over Cloudflare
 
 on:
     workflow_dispatch:
         inputs:
             model:
-                description: Ollama model to download
+                description: Ollama model to download and host
                 required: true
                 default: qwen2.5-coder:3b
                 type: choice
@@ -23,7 +23,7 @@ on:
                 type: string
 
             timeout_minutes:
-                description: Tunnel lifetime (1-55 minutes)
+                description: Minutes to keep model and tunnel online (1-300)
                 required: true
                 default: 30
                 type: number
@@ -32,21 +32,26 @@ permissions:
     contents: read
 
 concurrency:
-    group: ollama-pinggy-${{ github.repository }}
+    group: ollama-cloudflare-${{ github.repository }}
     cancel-in-progress: false
 
 jobs:
     serve:
-        name: Download and Host Model
+        name: Download and Host Ollama Model
         runs-on: ubuntu-latest
         timeout-minutes: 360
 
         steps:
+            # -------------------------------
+            # Resolve model
+            # -------------------------------
+
             - name: Resolve model
               id: resolve
               env:
                   INPUT_MODEL: ${{ inputs.model }}
                   CUSTOM_MODEL: ${{ inputs.custom_model }}
+              shell: bash
               run: |
                   set -euo pipefail
 
@@ -61,112 +66,181 @@ jobs:
                       exit 1
                   fi
 
-                  if [[ "$MODEL" == *$'\n'* ]]; then
+                  if [[ ! "$MODEL" =~ ^[a-zA-Z0-9._:/-]+$ ]]; then
                       echo "Invalid model reference"
                       exit 1
                   fi
 
                   echo "model=$MODEL" >> "$GITHUB_OUTPUT"
 
+                  echo "Selected model: $MODEL"
+
+            # -------------------------------
+            # Validate timeout
+            # -------------------------------
+
             - name: Validate timeout
               env:
                   TIMEOUT: ${{ inputs.timeout_minutes }}
+              shell: bash
               run: |
                   set -euo pipefail
 
-                  if [ "$TIMEOUT" -lt 1 ] || [ "$TIMEOUT" -gt 55 ]; then
-                      echo "Timeout must be between 1 and 55 minutes"
+                  if ! [[ "$TIMEOUT" =~ ^[0-9]+$ ]]; then
+                      echo "Timeout must be an integer"
                       exit 1
                   fi
 
+                  if [ "$TIMEOUT" -lt 1 ] || [ "$TIMEOUT" -gt 300 ]; then
+                      echo "Timeout must be between 1 and 300 minutes"
+                      exit 1
+                  fi
+
+                  echo "Server lifetime: $TIMEOUT minutes"
+
+            # -------------------------------
+            # Install Ollama
+            # -------------------------------
+
             - name: Install Ollama
+              shell: bash
               run: |
                   set -euo pipefail
 
                   curl -fsSL https://ollama.com/install.sh | sh
 
-                  sudo systemctl stop ollama || true
+                  # Stop the automatically installed service.
+                  sudo systemctl disable --now ollama.service || true
 
                   export OLLAMA_HOST=127.0.0.1:11434
 
+                  # Start Ollama manually.
                   ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+
                   echo "OLLAMA_PID=$!" >> "$GITHUB_ENV"
 
-                  echo "OLLAMA_HOST=127.0.0.1:11434" >> "$GITHUB_ENV"
+                  echo "Waiting for Ollama..."
+
+                  ready=false
 
                   for i in $(seq 1 60); do
-                      if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then
-                          echo "Ollama server is ready"
-                          exit 0
+                      if curl -fsS \
+                          http://127.0.0.1:11434/api/tags \
+                          >/dev/null; then
+                          ready=true
+                          break
                       fi
+
                       sleep 2
                   done
 
-                  cat "$RUNNER_TEMP/ollama.log"
-                  exit 1
+                  if [ "$ready" != true ]; then
+                      cat "$RUNNER_TEMP/ollama.log"
+                      echo "Ollama failed to start"
+                      exit 1
+                  fi
 
-            - name: Download model
+                  echo "Ollama is ready"
+
+            # -------------------------------
+            # Download model
+            # -------------------------------
+
+            - name: Download Ollama model
               env:
                   MODEL: ${{ steps.resolve.outputs.model }}
                   OLLAMA_HOST: 127.0.0.1:11434
+              shell: bash
               run: |
                   set -euo pipefail
 
-                  echo "Downloading: $MODEL"
+                  echo "================================"
+                  echo "Downloading Ollama model"
+                  echo "Model: $MODEL"
+                  echo "================================"
 
                   ollama pull "$MODEL"
 
-                  echo "Model downloaded successfully"
+                  echo ""
+                  echo "Model download completed"
 
                   ollama list
 
-            - name: Install SSH client
-              run: |
-                  sudo apt-get update
-                  sudo apt-get install -y openssh-client
+            # -------------------------------
+            # Install Cloudflare Tunnel
+            # -------------------------------
 
-            - name: Start Pinggy tunnel
-              env:
-                  MODEL: ${{ steps.resolve.outputs.model }}
-                  TIMEOUT: ${{ inputs.timeout_minutes }}
+            - name: Install Cloudflare Tunnel
+              shell: bash
               run: |
                   set -euo pipefail
 
-                  LOG="$RUNNER_TEMP/pinggy.log"
+                  curl -fsSL \
+                      https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+                      -o "$RUNNER_TEMP/cloudflared"
 
-                  echo "Starting Pinggy tunnel..."
+                  sudo install \
+                      -m 755 \
+                      "$RUNNER_TEMP/cloudflared" \
+                      /usr/local/bin/cloudflared
 
-                  ssh -T \
-                      -p 443 \
-                      -o StrictHostKeyChecking=no \
-                      -o UserKnownHostsFile=/dev/null \
-                      -o ServerAliveInterval=30 \
-                      -o ServerAliveCountMax=3 \
-                      -R0:127.0.0.1:11434 \
-                      free.pinggy.io \
+                  cloudflared --version
+
+            # -------------------------------
+            # Start public tunnel
+            # -------------------------------
+
+            - name: Start Cloudflare Quick Tunnel
+              env:
+                  MODEL: ${{ steps.resolve.outputs.model }}
+                  TIMEOUT: ${{ inputs.timeout_minutes }}
+              shell: bash
+              run: |
+                  set -euo pipefail
+
+                  LOG="$RUNNER_TEMP/cloudflared.log"
+
+                  echo "Starting Cloudflare Quick Tunnel..."
+
+                  cloudflared tunnel \
+                      --no-autoupdate \
+                      --protocol http2 \
+                      --url http://127.0.0.1:11434 \
                       > "$LOG" 2>&1 &
 
-                  PINGGY_PID=$!
+                  TUNNEL_PID=$!
 
                   cleanup() {
-                      kill "$PINGGY_PID" 2>/dev/null || true
+                      echo "Stopping services..."
+
+                      kill "$TUNNEL_PID" 2>/dev/null || true
                       kill "$OLLAMA_PID" 2>/dev/null || true
+
+                      wait "$TUNNEL_PID" 2>/dev/null || true
+                      wait "$OLLAMA_PID" 2>/dev/null || true
                   }
 
                   trap cleanup EXIT INT TERM
 
+                  # Wait for public URL.
+
                   URL=""
 
-                  for i in $(seq 1 60); do
-                      URL=$(grep -Eo 'https://[a-zA-Z0-9.-]+\.pinggy\.link' "$LOG" | head -1 || true)
+                  for i in $(seq 1 90); do
+                      URL=$(
+                          grep -Eo \
+                              'https://[a-zA-Z0-9-]+\.trycloudflare\.com' \
+                              "$LOG" |
+                              head -1 || true
+                      )
 
                       if [ -n "$URL" ]; then
                           break
                       fi
 
-                      if ! kill -0 "$PINGGY_PID" 2>/dev/null; then
+                      if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
                           cat "$LOG"
-                          echo "Pinggy tunnel failed"
+                          echo "Cloudflare tunnel stopped"
                           exit 1
                       fi
 
@@ -175,51 +249,83 @@ jobs:
 
                   if [ -z "$URL" ]; then
                       cat "$LOG"
-                      echo "Could not obtain Pinggy URL"
+                      echo "Failed to obtain public URL"
                       exit 1
                   fi
 
+                  # Check local Ollama API.
+
+                  if ! curl -fsS \
+                      http://127.0.0.1:11434/api/tags \
+                      >/dev/null; then
+                      echo "Ollama API is not responding"
+                      exit 1
+                  fi
+
+                  # Publish connection information.
+
                   echo ""
-                  echo "=================================="
-                  echo "       OLLAMA SERVER ONLINE"
-                  echo "=================================="
+                  echo "=========================================="
+                  echo "       OLLAMA SERVER IS ONLINE"
+                  echo "=========================================="
+                  echo ""
                   echo "Model: $MODEL"
-                  echo "URL: $URL"
-                  echo "API: $URL/api"
+                  echo "Public URL: $URL"
+                  echo "API Base: $URL/api"
+                  echo "Generate: $URL/api/generate"
+                  echo "Chat: $URL/api/chat"
                   echo "Timeout: $TIMEOUT minutes"
-                  echo "=================================="
+                  echo ""
+                  echo "=========================================="
 
                   {
-                      echo "## Ollama Server"
+                      echo "## Ollama Model Server"
                       echo ""
-                      echo "- **Model:** \`$MODEL\`"
-                      echo "- **Public URL:** $URL"
-                      echo "- **API Base:** \`$URL/api\`"
-                      echo "- **API Generate:** \`$URL/api/generate\`"
-                      echo "- **API Chat:** \`$URL/api/chat\`"
-                      echo "- **Lifetime:** $TIMEOUT minutes"
+                      echo "| Property | Value |"
+                      echo "|---|---|"
+                      echo "| Model | \`$MODEL\` |"
+                      echo "| Public URL | $URL |"
+                      echo "| API Base | \`$URL/api\` |"
+                      echo "| Generate | \`$URL/api/generate\` |"
+                      echo "| Chat | \`$URL/api/chat\` |"
+                      echo "| Lifetime | $TIMEOUT minutes |"
+                      echo ""
+                      echo "### Example request"
+                      echo ""
+                      echo '```bash'
+                      echo "curl $URL/api/generate \\"
+                      echo "  -H 'Content-Type: application/json' \\"
+                      echo "  -d '{\"model\":\"$MODEL\",\"prompt\":\"Hello\",\"stream\":false}'"
+                      echo '```'
                   } >> "$GITHUB_STEP_SUMMARY"
 
-                  echo "Waiting for timeout..."
+                  # Keep services alive.
+
+                  echo ""
+                  echo "Keeping Ollama and Cloudflare online..."
 
                   elapsed=0
                   limit=$((TIMEOUT * 60))
 
                   while [ "$elapsed" -lt "$limit" ]; do
-                      if ! kill -0 "$PINGGY_PID" 2>/dev/null; then
-                          echo "Pinggy tunnel disconnected"
+
+                      if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+                          echo "Cloudflare tunnel disconnected"
                           cat "$LOG"
                           exit 1
                       fi
 
                       if ! kill -0 "$OLLAMA_PID" 2>/dev/null; then
-                          echo "Ollama server stopped"
+                          echo "Ollama process stopped"
+                          cat "$RUNNER_TEMP/ollama.log"
                           exit 1
                       fi
 
                       sleep 10
+
                       elapsed=$((elapsed + 10))
                   done
 
-                  echo "Tunnel lifetime completed"
+                  echo ""
+                  echo "Server lifetime completed successfully"
                   
