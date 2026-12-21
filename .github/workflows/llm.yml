@@ -23,7 +23,7 @@ on:
                 type: string
 
             timeout_minutes:
-                description: Minutes to keep model and tunnel online (1-300)
+                description: Keep model and tunnel online (1-300 minutes)
                 required: true
                 default: 30
                 type: number
@@ -37,21 +37,21 @@ concurrency:
 
 jobs:
     serve:
-        name: Download and Host Ollama Model
+        name: Download and Host Model
         runs-on: ubuntu-latest
         timeout-minutes: 360
 
         steps:
-            # -------------------------------
+            # ---------------------------------
             # Resolve model
-            # -------------------------------
+            # ---------------------------------
 
             - name: Resolve model
               id: resolve
+              shell: bash
               env:
                   INPUT_MODEL: ${{ inputs.model }}
                   CUSTOM_MODEL: ${{ inputs.custom_model }}
-              shell: bash
               run: |
                   set -euo pipefail
 
@@ -75,14 +75,14 @@ jobs:
 
                   echo "Selected model: $MODEL"
 
-            # -------------------------------
+            # ---------------------------------
             # Validate timeout
-            # -------------------------------
+            # ---------------------------------
 
             - name: Validate timeout
+              shell: bash
               env:
                   TIMEOUT: ${{ inputs.timeout_minutes }}
-              shell: bash
               run: |
                   set -euo pipefail
 
@@ -96,34 +96,24 @@ jobs:
                       exit 1
                   fi
 
-                  echo "Server lifetime: $TIMEOUT minutes"
-
-            # -------------------------------
+            # ---------------------------------
             # Install Ollama
-            # -------------------------------
+            # ---------------------------------
 
-            - name: Install Ollama
+            - name: Install and Start Ollama
               shell: bash
               run: |
                   set -euo pipefail
 
                   curl -fsSL https://ollama.com/install.sh | sh
 
-                  # Stop the automatically installed service.
-                  sudo systemctl disable --now ollama.service || true
+                  sudo systemctl enable --now ollama.service
 
-                  export OLLAMA_HOST=127.0.0.1:11434
-
-                  # Start Ollama manually.
-                  ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
-
-                  echo "OLLAMA_PID=$!" >> "$GITHUB_ENV"
-
-                  echo "Waiting for Ollama..."
+                  echo "Waiting for Ollama API..."
 
                   ready=false
 
-                  for i in $(seq 1 60); do
+                  for i in $(seq 1 90); do
                       if curl -fsS \
                           http://127.0.0.1:11434/api/tags \
                           >/dev/null; then
@@ -135,40 +125,48 @@ jobs:
                   done
 
                   if [ "$ready" != true ]; then
-                      cat "$RUNNER_TEMP/ollama.log"
-                      echo "Ollama failed to start"
+                      sudo systemctl status ollama.service --no-pager || true
+                      sudo journalctl -u ollama.service --no-pager -n 100
                       exit 1
                   fi
 
                   echo "Ollama is ready"
 
-            # -------------------------------
-            # Download model
-            # -------------------------------
+                  sudo systemctl status ollama.service --no-pager
 
-            - name: Download Ollama model
+            # ---------------------------------
+            # Download model
+            # ---------------------------------
+
+            - name: Download Ollama Model
+              shell: bash
               env:
                   MODEL: ${{ steps.resolve.outputs.model }}
                   OLLAMA_HOST: 127.0.0.1:11434
-              shell: bash
               run: |
                   set -euo pipefail
 
                   echo "================================"
-                  echo "Downloading Ollama model"
-                  echo "Model: $MODEL"
+                  echo "Downloading model: $MODEL"
                   echo "================================"
 
                   ollama pull "$MODEL"
 
                   echo ""
-                  echo "Model download completed"
+                  echo "Model downloaded successfully"
 
                   ollama list
 
-            # -------------------------------
-            # Install Cloudflare Tunnel
-            # -------------------------------
+                  echo ""
+                  echo "Checking local API..."
+
+                  curl -fsS \
+                      http://127.0.0.1:11434/api/tags \
+                      | jq .
+
+            # ---------------------------------
+            # Install cloudflared
+            # ---------------------------------
 
             - name: Install Cloudflare Tunnel
               shell: bash
@@ -186,38 +184,57 @@ jobs:
 
                   cloudflared --version
 
-            # -------------------------------
-            # Start public tunnel
-            # -------------------------------
+            # ---------------------------------
+            # Start tunnel and keep alive
+            # ---------------------------------
 
             - name: Start Cloudflare Quick Tunnel
+              shell: bash
               env:
                   MODEL: ${{ steps.resolve.outputs.model }}
                   TIMEOUT: ${{ inputs.timeout_minutes }}
-              shell: bash
               run: |
                   set -euo pipefail
 
                   LOG="$RUNNER_TEMP/cloudflared.log"
+                  LOCAL_URL="http://127.0.0.1:11434"
 
+                  # Verify Ollama before exposing it.
+
+                  echo "Checking Ollama..."
+
+                  curl -fsS \
+                      "$LOCAL_URL/api/tags" \
+                      -o "$RUNNER_TEMP/local-tags.json"
+
+                  cat "$RUNNER_TEMP/local-tags.json" | jq .
+
+                  # Start Cloudflare Quick Tunnel.
+                  #
+                  # IMPORTANT:
+                  # Ollama rejects external Host headers by default.
+                  # Rewrite the incoming Host header to localhost:11434.
+
+                  echo ""
                   echo "Starting Cloudflare Quick Tunnel..."
 
                   cloudflared tunnel \
                       --no-autoupdate \
-                      --protocol http2 \
-                      --url http://127.0.0.1:11434 \
+                      --http-host-header localhost:11434 \
+                      --url "$LOCAL_URL" \
                       > "$LOG" 2>&1 &
 
                   TUNNEL_PID=$!
 
                   cleanup() {
-                      echo "Stopping services..."
+                      echo "Stopping Cloudflare tunnel..."
 
                       kill "$TUNNEL_PID" 2>/dev/null || true
-                      kill "$OLLAMA_PID" 2>/dev/null || true
-
                       wait "$TUNNEL_PID" 2>/dev/null || true
-                      wait "$OLLAMA_PID" 2>/dev/null || true
+
+                      echo "Stopping Ollama service..."
+
+                      sudo systemctl stop ollama.service || true
                   }
 
                   trap cleanup EXIT INT TERM
@@ -227,6 +244,7 @@ jobs:
                   URL=""
 
                   for i in $(seq 1 90); do
+
                       URL=$(
                           grep -Eo \
                               'https://[a-zA-Z0-9-]+\.trycloudflare\.com' \
@@ -240,7 +258,7 @@ jobs:
 
                       if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
                           cat "$LOG"
-                          echo "Cloudflare tunnel stopped"
+                          echo "Cloudflare tunnel failed"
                           exit 1
                       fi
 
@@ -249,34 +267,72 @@ jobs:
 
                   if [ -z "$URL" ]; then
                       cat "$LOG"
-                      echo "Failed to obtain public URL"
+                      echo "Could not obtain Cloudflare URL"
                       exit 1
                   fi
 
-                  # Check local Ollama API.
+                  echo ""
+                  echo "Cloudflare URL: $URL"
 
-                  if ! curl -fsS \
-                      http://127.0.0.1:11434/api/tags \
-                      >/dev/null; then
-                      echo "Ollama API is not responding"
+                  # Wait for public API readiness.
+                  #
+                  # The tunnel URL may become available before
+                  # its public routing is completely ready.
+
+                  echo ""
+                  echo "Testing public Ollama API..."
+
+                  PUBLIC_STATUS="000"
+
+                  for i in $(seq 1 30); do
+
+                      PUBLIC_STATUS=$(
+                          curl -sS \
+                              --max-time 15 \
+                              -o "$RUNNER_TEMP/public-tags.json" \
+                              -w "%{http_code}" \
+                              "$URL/api/tags" || true
+                      )
+
+                      if [ "$PUBLIC_STATUS" = "200" ]; then
+                          break
+                      fi
+
+                      echo "Public API status: $PUBLIC_STATUS"
+                      sleep 3
+                  done
+
+                  if [ "$PUBLIC_STATUS" != "200" ]; then
+                      echo ""
+                      echo "Public API verification failed"
+                      echo "HTTP status: $PUBLIC_STATUS"
+
+                      echo ""
+                      echo "===== LOCAL API ====="
+
+                      curl -i --max-time 15 \
+                          "$LOCAL_URL/api/tags" || true
+
+                      echo ""
+                      echo "===== PUBLIC API ====="
+
+                      curl -i --max-time 30 \
+                          "$URL/api/tags" || true
+
+                      echo ""
+                      echo "===== CLOUDFLARED LOG ====="
+
+                      cat "$LOG"
+
                       exit 1
                   fi
 
-                  # Publish connection information.
+                  echo ""
+                  echo "Public API is working!"
 
-                  echo ""
-                  echo "=========================================="
-                  echo "       OLLAMA SERVER IS ONLINE"
-                  echo "=========================================="
-                  echo ""
-                  echo "Model: $MODEL"
-                  echo "Public URL: $URL"
-                  echo "API Base: $URL/api"
-                  echo "Generate: $URL/api/generate"
-                  echo "Chat: $URL/api/chat"
-                  echo "Timeout: $TIMEOUT minutes"
-                  echo ""
-                  echo "=========================================="
+                  cat "$RUNNER_TEMP/public-tags.json" | jq .
+
+                  # Publish connection details.
 
                   {
                       echo "## Ollama Model Server"
@@ -284,13 +340,14 @@ jobs:
                       echo "| Property | Value |"
                       echo "|---|---|"
                       echo "| Model | \`$MODEL\` |"
+                      echo "| Status | Online |"
                       echo "| Public URL | $URL |"
                       echo "| API Base | \`$URL/api\` |"
                       echo "| Generate | \`$URL/api/generate\` |"
                       echo "| Chat | \`$URL/api/chat\` |"
-                      echo "| Lifetime | $TIMEOUT minutes |"
+                      echo "| Timeout | $TIMEOUT minutes |"
                       echo ""
-                      echo "### Example request"
+                      echo "### Generate API"
                       echo ""
                       echo '```bash'
                       echo "curl $URL/api/generate \\"
@@ -299,13 +356,24 @@ jobs:
                       echo '```'
                   } >> "$GITHUB_STEP_SUMMARY"
 
-                  # Keep services alive.
-
                   echo ""
-                  echo "Keeping Ollama and Cloudflare online..."
+                  echo "=========================================="
+                  echo "          OLLAMA SERVER ONLINE"
+                  echo "=========================================="
+                  echo "Model: $MODEL"
+                  echo "URL: $URL"
+                  echo "API: $URL/api"
+                  echo "HTTP Status: $PUBLIC_STATUS"
+                  echo "Timeout: $TIMEOUT minutes"
+                  echo "=========================================="
+
+                  # Keep tunnel and Ollama service alive.
 
                   elapsed=0
                   limit=$((TIMEOUT * 60))
+
+                  echo ""
+                  echo "Keeping services online..."
 
                   while [ "$elapsed" -lt "$limit" ]; do
 
@@ -315,9 +383,9 @@ jobs:
                           exit 1
                       fi
 
-                      if ! kill -0 "$OLLAMA_PID" 2>/dev/null; then
-                          echo "Ollama process stopped"
-                          cat "$RUNNER_TEMP/ollama.log"
+                      if ! sudo systemctl is-active --quiet ollama.service; then
+                          echo "Ollama service stopped"
+                          sudo journalctl -u ollama.service --no-pager -n 100
                           exit 1
                       fi
 
@@ -327,5 +395,5 @@ jobs:
                   done
 
                   echo ""
-                  echo "Server lifetime completed successfully"
+                  echo "Server lifetime completed"
                   
