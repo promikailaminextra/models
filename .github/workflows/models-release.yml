@@ -111,7 +111,7 @@ jobs:
           [ "$INCLUDE_DEEPSEEK_CODER" = "true" ] && models+=("deepseek-coder:6.7b")
           [ "$INCLUDE_QWEN25_CODER_7B" = "true" ] && models+=("qwen2.5-coder:7b")
           [ "$INCLUDE_QWEN25_CODER_3B" = "true" ] && models+=("qwen2.5-coder:3b")
-          [ "$INCLUDE_NEMOTRON_DORY_2_0" = "true" ] && models+=("hf.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF:Q4_K_M")
+          [ "$INCLUDE_NEMOTRON_DORY_2_0" = "true" ] && models+=("robit/nemotron-labs-dory2.0-4b:q4_k_m")
 
           if [ -n "$EXTRA_MODELS" ]; then
             while IFS= read -r model; do

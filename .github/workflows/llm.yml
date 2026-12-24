@@ -14,7 +14,7 @@ on:
                     - qwen2.5-coder:7b
                     - deepseek-coder:6.7b
                     - starcoder2:7b
-                    - hf.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF:Q4_K_M
+                    - robit/nemotron-labs-dory2.0-4b:q4_k_m
                     - custom
 
             custom_model:

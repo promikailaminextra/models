@@ -16,7 +16,7 @@ The model release workflow supports these Ollama models:
 | DeepSeek-Coder 6.7B | `deepseek-coder:6.7b` |
 | Qwen2.5-Coder 7B | `qwen2.5-coder:7b` |
 | Qwen2.5-Coder 3B | `qwen2.5-coder:3b` |
-| Nemotron Dory 2.0 4B | `hf.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF:Q4_K_M` |
+| Nemotron Dory 2.0 4B | `robit/nemotron-labs-dory2.0-4b:q4_k_m` |
 
 The [`llm-models`](https://github.com/promikailamin/models/releases/tag/llm-models)
 release contains packaged assets for all five models. Assets are split below
