@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Nemotron Dory 2.0 Chat</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    margin: 0; padding: 0;
+    background: #0f172a; color: #f8fafc;
+    height: 100vh; display: flex; flex-direction: column;
+  }
+  header {
+    background: #1e293b; padding: 1rem; border-bottom: 1px solid #334155;
+    display: flex; align-items: center; gap: 0.75rem;
+  }
+  h1 { font-size: 1rem; margin: 0; color: #38bdf8; }
+  .status { font-size: 0.75rem; color: #94a3b8; }
+  .status.ok { color: #4ade80; }
+  .status.err { color: #f87171; }
+  main {
+    flex: 1; overflow-y: auto; padding: 1rem; display: flex; flex-direction: column; gap: 1rem;
+  }
+  .bubble {
+    max-width: 80%; padding: 0.75rem 1rem; border-radius: 1rem; line-height: 1.4;
+  }
+  .user { align-self: flex-end; background: #3b82f6; color: white; border-bottom-right-radius: 0.25rem; }
+  .assistant { align-self: flex-start; background: #334155; color: #f1f5f9; border-bottom-left-radius: 0.25rem; }
+  .assistant .reasoning { font-size: 0.85rem; color: #94a3b8; font-style: italic; margin-top: 0.5rem; border-top: 1px solid #475569; padding-top: 0.5rem; }
+  .error { color: #f87171; font-size: 0.9rem; }
+  .typing { font-style: italic; color: #94a3b8; }
+  form {
+    background: #1e293b; padding: 1rem; border-top: 1px solid #334155;
+    display: flex; gap: 0.5rem;
+  }
+  input#msg { flex: 1; padding: 0.75rem; border-radius: 0.5rem; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 1rem; }
+  button { padding: 0.75rem 1.25rem; border-radius: 0.5rem; border: none; background: #3b82f6; color: white; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .config {
+    background: #1e293b; padding: 0.75rem 1rem; border-bottom: 1px solid #334155;
+    display: flex; align-items: center; gap: 0.75rem; font-size: 0.85rem;
+  }
+  .config label { color: #94a3b8; }
+  .config input { flex: 1; padding: 0.4rem; border-radius: 0.25rem; border: 1px solid #475569; background: #0f172a; color: #f8fafc; }
+  .divider { height: 1px; background: #334155; margin: 0.5rem 0; }
+</style>
+</head>
+<body>
+<header>
+  <span>🤖</span>
+  <div>
+    <h1>Nemotron Dory 2.0 Chat</h1>
+    <div class="status" id="status">Checking connection…</div>
+  </div>
+</header>
+<div class="divider"></div>
+<main id="chat"></main>
+<form id="form">
+  <input id="msg" type="text" placeholder="Type a message…" disabled autocomplete="off">
+  <button id="send" type="submit" disabled>Send</button>
+</form>
+
+<script>
+const API_BASE = (prompt('Enter your tunnel URL (e.g. https://xxx.trycloudflare.com) or leave blank for current:') || location.origin.replace(/\/$/, ''));
+const MODEL = 'models/dory2.gguf';
+const statusEl = document.getElementById('status');
+const chatEl = document.getElementById('chat');
+const form = document.getElementById('form');
+const msg = document.getElementById('msg');
+const send = document.getElementById('send');
+
+let ready = false;
+
+async function check() {
+  try {
+    const r = await fetch(API_BASE + '/v1/models', { signal: AbortSignal.timeout(8000) });
+    if (r.ok) { statusEl.textContent = '● Online'; statusEl.className = 'status ok'; ready = true; enable(); }
+    else throw new Error('status ' + r.status);
+  } catch (e) {
+    statusEl.textContent = '✖ ' + (e.message || 'offline');
+    statusEl.className = 'status err';
+  }
+}
+
+function enable() {
+  msg.disabled = false; send.disabled = false; msg.focus();
+}
+
+function addBubble(role, text, reasoning) {
+  const div = document.createElement('div');
+  div.className = 'bubble ' + role;
+  const p = document.createElement('p');
+  p.textContent = text;
+  div.appendChild(p);
+  if (reasoning) {
+    const r = document.createElement('div');
+    r.className = 'reasoning';
+    r.textContent = reasoning;
+    div.appendChild(r);
+  }
+  chatEl.appendChild(div);
+  chatEl.scrollTop = chatEl.scrollHeight;
+  return div;
+}
+
+async function sendMessage(content) {
+  addBubble('user', content);
+  const typing = document.createElement('div');
+  typing.className = 'bubble assistant typing';
+  typing.textContent = '…';
+  chatEl.appendChild(typing);
+  chatEl.scrollTop = chatEl.scrollHeight;
+
+  try {
+    const r = await fetch(API_BASE + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: MODEL,
+        messages: [{ role: 'user', content }],
+        temperature: 0.7,
+        stream: false
+      })
+    });
+    typing.remove();
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const data = await r.json();
+    const choice = data.choices?.[0];
+    const content = choice?.message?.content || '(no response)';
+    const reasoning = choice?.message?.reasoning_content || null;
+    addBubble('assistant', content, reasoning);
+  } catch (e) {
+    typing.remove();
+    addBubble('assistant', 'Error: ' + (e.message || 'request failed'));
+  }
+}
+
+check();
+
+form.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const text = msg.value.trim();
+  if (!text || !ready) return;
+  msg.value = '';
+  sendMessage(text);
+});
+
+msg.addEventListener('keypress', (e) => { if (e.key === 'Enter') form.requestSubmit(); });
+</script>
+</body>
+</html>
