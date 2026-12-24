@@ -161,7 +161,8 @@ cat qwen2.5-coder-3b.tar.part-* | tar -xf - -C ~/.ollama/models
 
 ## Repository layout
 
-- `.github/workflows/llm.yml`: serve a model, publish the `tunnel` release, and run the CLI agent.
+- `.github/workflows/llm.yml`: serve an Ollama model, publish the `tunnel` release, and run the CLI agent.
+- `.github/workflows/llama.yml`: build llama.cpp from the Nemotron Dory 2.0 fork and serve the `dory2` GGUF model over a Cloudflare tunnel (needed because stock Ollama/llama.cpp does not yet support the `dory2` architecture).
 - `.github/workflows/models-release.yml`: package models into a release.
 - `.github/workflows/build.yml`: build and test the CLI agent for x86_64 and aarch64.
 - `.github/workflows/tunnel-cleanup.yml`: mark a stale `tunnel` release offline when no run is active.

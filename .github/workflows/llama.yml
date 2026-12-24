@@ -1,0 +1,266 @@
+name: Nemotron Dory 2.0 over Cloudflare
+
+on:
+  workflow_dispatch:
+    inputs:
+      model_url:
+        description: GGUF model URL (Hugging Face resolve link)
+        required: true
+        default: "https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF/resolve/main/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf"
+        type: string
+      timeout_minutes:
+        description: Keep model and tunnel online (1-300 minutes)
+        required: true
+        default: 30
+        type: number
+
+permissions:
+  contents: read
+
+concurrency:
+  group: llama-cloudflare-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  serve:
+    name: Build and Host Nemotron Dory 2.0
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      # ---------------------------------
+      # Checkout repository
+      # ---------------------------------
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ---------------------------------
+      # Install build dependencies
+      # ---------------------------------
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ curl
+
+      # ---------------------------------
+      # Build llama.cpp from Dory 2.0 fork
+      # ---------------------------------
+
+      - name: Build llama.cpp (Dory 2.0 fork)
+        run: |
+          set -euo pipefail
+
+          git clone --branch nemotron-academia \
+              https://github.com/shan18/llama.cpp.git llama.cpp-dory
+          cd llama.cpp-dory
+          git checkout c7a2009584dce855eb7dece379010e89f1ceb521
+
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target llama-server --parallel
+
+          echo "LLAMA_SERVER=$(pwd)/build/bin/llama-server" >> "$GITHUB_ENV"
+
+      # ---------------------------------
+      # Download GGUF model
+      # ---------------------------------
+
+      - name: Download GGUF model
+        run: |
+          set -euo pipefail
+
+          mkdir -p models
+          curl -L --retry 3 --retry-delay 5 \
+              -o models/dory2.gguf \
+              "${{ inputs.model_url }}"
+
+          echo "Model saved to models/dory2.gguf"
+          ls -lh models/dory2.gguf
+
+      # ---------------------------------
+      # Install Cloudflare Tunnel
+      # ---------------------------------
+
+      - name: Install Cloudflare Tunnel
+        run: |
+          set -euo pipefail
+
+          curl -fsSL \
+              https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+              -o "$RUNNER_TEMP/cloudflared"
+
+          sudo install -m 755 "$RUNNER_TEMP/cloudflared" /usr/local/bin/cloudflared
+
+          cloudflared --version
+
+      # ---------------------------------
+      # Start llama-server and expose via tunnel
+      # ---------------------------------
+
+      - name: Start llama-server and Tunnel
+        env:
+          TIMEOUT: ${{ inputs.timeout_minutes }}
+        run: |
+          set -euo pipefail
+
+          LOG="$RUNNER_TEMP/llama.log"
+
+          # Start llama-server on 127.0.0.1:11434
+
+          "$LLAMA_SERVER" \
+              -m models/dory2.gguf \
+              --host 127.0.0.1 \
+              --port 11434 \
+              > "$LOG" 2>&1 &
+
+          LLAMA_PID=$!
+
+          cleanup() {
+            echo "Stopping llama-server..."
+            kill "$LLAMA_PID" 2>/dev/null || true
+            wait "$LLAMA_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT INT TERM
+
+          # Wait for llama-server readiness (OpenAI-compatible /v1/models)
+
+          ready=false
+
+          for i in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:11434/v1/models >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+
+            if ! kill -0 "$LLAMA_PID" 2>/dev/null; then
+              echo "llama-server exited early"
+              cat "$LOG"
+              exit 1
+            fi
+
+            sleep 2
+          done
+
+          if [ "$ready" != true ]; then
+            cat "$LOG"
+            echo "llama-server failed to start"
+            exit 1
+          fi
+
+          echo "llama-server is ready"
+
+          # Start Cloudflare Quick Tunnel
+
+          TUNNEL_LOG="$RUNNER_TEMP/cloudflared.log"
+
+          cloudflared tunnel \
+              --no-autoupdate \
+              --url http://127.0.0.1:11434 \
+              > "$TUNNEL_LOG" 2>&1 &
+
+          TUNNEL_PID=$!
+
+          URL=""
+
+          for i in $(seq 1 90); do
+            URL=$(
+              grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' \
+                "$TUNNEL_LOG" | head -1 || true
+            )
+
+            if [ -n "$URL" ]; then
+              break
+            fi
+
+            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              cat "$TUNNEL_LOG"
+              echo "Cloudflare tunnel failed"
+              exit 1
+            fi
+
+            sleep 2
+          done
+
+          if [ -z "$URL" ]; then
+            cat "$TUNNEL_LOG"
+            echo "Could not obtain Cloudflare URL"
+            exit 1
+          fi
+
+          echo ""
+          echo "Cloudflare URL: $URL"
+          echo "API Base: $URL/v1"
+          echo ""
+
+          # Verify public endpoint
+
+          for i in $(seq 1 30); do
+            STATUS=$(curl -sS -o /dev/null -w "%{http_code}" \
+                --max-time 15 "$URL/v1/models" || true)
+
+            if [ "$STATUS" = "200" ]; then
+              echo "Public API is working!"
+              break
+            fi
+
+            echo "Public API status: $STATUS"
+            sleep 3
+          done
+
+          # Publish connection details
+
+          {
+            echo "## Nemotron Dory 2.0 Server"
+            echo ""
+            echo "| Property | Value |"
+            echo "|---|---|"
+            echo "| Model | Nemotron Dory 2.0 4B |"
+            echo "| Status | Online |"
+            echo "| Public URL | $URL |"
+            echo "| API Base | \`$URL/v1\` |"
+            echo "| Chat | \`$URL/v1/chat/completions\` |"
+            echo "| Timeout | $TIMEOUT minutes |"
+            echo ""
+            echo "### Example"
+            echo ""
+            echo '```bash'
+            echo "curl $URL/v1/chat/completions \\"
+            echo "  -H 'Content-Type: application/json' \\"
+            echo "  -d '{\"model\":\"dory2\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}]}'"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "=========================================="
+          echo "          LLAMA SERVER ONLINE"
+          echo "=========================================="
+          echo "URL: $URL"
+          echo "API: $URL/v1"
+          echo "Timeout: $TIMEOUT minutes"
+          echo "=========================================="
+
+          # Keep services alive
+
+          elapsed=0
+          limit=$((TIMEOUT * 60))
+
+          while [ "$elapsed" -lt "$limit" ]; do
+
+            if ! kill -0 "$LLAMA_PID" 2>/dev/null; then
+              echo "llama-server stopped"
+              cat "$LOG"
+              exit 1
+            fi
+
+            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              echo "Cloudflare tunnel disconnected"
+              cat "$TUNNEL_LOG"
+              exit 1
+            fi
+
+            sleep 10
+            elapsed=$((elapsed + 10))
+          done
+
+          echo ""
+          echo "Server lifetime completed"
