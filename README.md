@@ -16,9 +16,10 @@ The model release workflow supports these Ollama models:
 | DeepSeek-Coder 6.7B | `deepseek-coder:6.7b` |
 | Qwen2.5-Coder 7B | `qwen2.5-coder:7b` |
 | Qwen2.5-Coder 3B | `qwen2.5-coder:3b` |
+| Nemotron Dory 2.0 4B | `hf.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF:Q4_K_M` |
 
 The [`llm-models`](https://github.com/promikailamin/llm_runner/releases/tag/llm-models)
-release contains packaged assets for all four models. Assets are split below
+release contains packaged assets for all five models. Assets are split below
 GitHub's 2 GiB per-file limit and `SHA256SUMS` covers every part. Re-run
 **Publish LLM models** to regenerate or update the release.
 
